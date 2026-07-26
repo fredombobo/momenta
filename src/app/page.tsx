@@ -1,13 +1,25 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
-import { EMOTIONS, GenerationResult } from "@/lib/types";
+import { useState, useRef, useEffect } from "react";
+import {
+  EMOTIONS,
+  GenerationResult,
+  MAX_EMOTIONS,
+  MAX_TEXT_LENGTH,
+  EmotionOption,
+} from "@/lib/types";
 import html2canvas from "html2canvas";
+
+const EMOTION_GROUPS: { key: EmotionOption["group"]; label: string }[] = [
+  { key: "warm", label: "温暖系" },
+  { key: "hot", label: "炽热系" },
+  { key: "cold", label: "冷色系" },
+  { key: "complex", label: "复杂系" },
+];
 
 export default function Home() {
   const [text, setText] = useState("");
   const [selectedEmotions, setSelectedEmotions] = useState<string[]>([]);
-  const MAX_EMOTIONS = 3;
   const [isGenerating, setIsGenerating] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
   const [result, setResult] = useState<GenerationResult | null>(null);
@@ -18,32 +30,70 @@ export default function Home() {
   const [introTextVisible, setIntroTextVisible] = useState(false);
   const resultRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
+  const stepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Intro animation on first visit
   useEffect(() => {
     const visited = localStorage.getItem("momenta-visited");
     if (!visited) {
       setIntroVisible(true);
-      // Show dot first, then text, then fade out
-      setTimeout(() => setIntroTextVisible(true), 800);
-      setTimeout(() => {
+      const t1 = setTimeout(() => setIntroTextVisible(true), 800);
+      const t2 = setTimeout(() => {
         setIntroFading(true);
-        setTimeout(() => {
+        const t3 = setTimeout(() => {
           setIntroVisible(false);
           localStorage.setItem("momenta-visited", "true");
         }, 800);
+        return () => clearTimeout(t3);
       }, 3200);
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+      };
     }
   }, []);
 
-  const selectedEmotionLabels = selectedEmotions.map(id => EMOTIONS.find(e => e.id === id)?.label).filter(Boolean);
+  // Cleanup loading interval on unmount
+  useEffect(() => {
+    return () => {
+      if (stepIntervalRef.current) {
+        clearInterval(stepIntervalRef.current);
+        stepIntervalRef.current = null;
+      }
+    };
+  }, []);
+
+  const selectedEmotionLabels = selectedEmotions
+    .map((id) => EMOTIONS.find((e) => e.id === id)?.label)
+    .filter(Boolean) as string[];
 
   const LOADING_STEPS = [
     { text: "正在解读你的记忆...", icon: "🔮" },
-    { text: selectedEmotionLabels.length > 0 ? `发现情绪：${selectedEmotionLabels.join("、")}` : "感受情绪氛围...", icon: "✨" },
+    {
+      text:
+        selectedEmotionLabels.length > 0
+          ? `发现情绪：${selectedEmotionLabels.join("、")}`
+          : "感受情绪氛围...",
+      icon: "✨",
+    },
     { text: "选择投射形态", icon: "🦌" },
     { text: "凝固中...", icon: "💎" },
   ];
+
+  const toggleEmotion = (id: string) => {
+    setSelectedEmotions((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (prev.length >= MAX_EMOTIONS) return prev;
+      return [...prev, id];
+    });
+  };
+
+  const clearStepInterval = () => {
+    if (stepIntervalRef.current) {
+      clearInterval(stepIntervalRef.current);
+      stepIntervalRef.current = null;
+    }
+  };
 
   const handleGenerate = async () => {
     if (!text.trim()) return;
@@ -52,9 +102,9 @@ export default function Home() {
     setError(null);
     setResult(null);
     setLoadingStep(0);
+    clearStepInterval();
 
-    // Animate loading steps
-    const stepInterval = setInterval(() => {
+    stepIntervalRef.current = setInterval(() => {
       setLoadingStep((prev) => {
         if (prev < LOADING_STEPS.length - 1) return prev + 1;
         return prev;
@@ -62,30 +112,36 @@ export default function Home() {
     }, 2000);
 
     try {
+      // 统一契约：传 emotion id，后端 normalize
       const response = await fetch("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: text.trim(),
-          emotions: selectedEmotions.length > 0
-            ? selectedEmotions.map(id => EMOTIONS.find((e) => e.id === id)?.label).filter(Boolean)
-            : undefined,
+          emotions: selectedEmotions.length > 0 ? selectedEmotions : undefined,
         }),
       });
 
-      clearInterval(stepInterval);
+      clearStepInterval();
 
-      if (!response.ok) throw new Error("生成失败");
+      const data = await response.json();
 
-      const data: GenerationResult = await response.json();
-      setResult(data);
+      if (!response.ok) {
+        throw new Error(data?.error || "生成失败");
+      }
+
+      if (data?.error) {
+        throw new Error(data.error);
+      }
+
+      setResult(data as GenerationResult);
 
       setTimeout(() => {
         resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       }, 100);
-    } catch {
-      clearInterval(stepInterval);
-      setError("凝固失败，请稍后重试");
+    } catch (err) {
+      clearStepInterval();
+      setError(err instanceof Error ? err.message : "凝固失败，请稍后重试");
     } finally {
       setIsGenerating(false);
     }
@@ -105,8 +161,7 @@ export default function Home() {
       link.href = canvas.toDataURL("image/png");
       link.click();
     } catch {
-      // Fallback: open image in new tab
-      if (result) window.open(result.imageUrl, "_blank");
+      if (result?.imageUrl) window.open(result.imageUrl, "_blank");
     }
   };
 
@@ -122,9 +177,12 @@ export default function Home() {
         // User cancelled share
       }
     } else {
-      // Fallback: copy link
-      navigator.clipboard.writeText(window.location.href);
-      alert("链接已复制到剪贴板");
+      try {
+        await navigator.clipboard.writeText(window.location.href);
+        alert("链接已复制到剪贴板");
+      } catch {
+        alert("复制失败，请手动复制浏览器地址");
+      }
     }
   };
 
@@ -139,8 +197,11 @@ export default function Home() {
   const formatTimestamp = (iso: string) => {
     const d = new Date(iso);
     return d.toLocaleString("zh-CN", {
-      year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
     });
   };
 
@@ -168,14 +229,23 @@ export default function Home() {
         <section className="text-center mb-10 md:mb-14 max-w-2xl">
           <h1
             className="text-4xl md:text-6xl font-light tracking-wide mb-3"
-            style={{ fontFamily: "'Noto Serif SC', serif", color: "var(--text-primary)" }}
+            style={{
+              fontFamily: "'Noto Serif SC', serif",
+              color: "var(--text-primary)",
+            }}
           >
             Momenta
-            <span className="text-2xl md:text-3xl align-top ml-1" style={{ color: "var(--accent-amber)" }}>
+            <span
+              className="text-2xl md:text-3xl align-top ml-1"
+              style={{ color: "var(--accent-amber)" }}
+            >
               凝刻
             </span>
           </h1>
-          <p className="text-lg md:text-xl font-light" style={{ color: "var(--text-secondary)" }}>
+          <p
+            className="text-lg md:text-xl font-light"
+            style={{ color: "var(--text-secondary)" }}
+          >
             冻结你的瞬间
           </p>
         </section>
@@ -196,10 +266,13 @@ export default function Home() {
                   fontSize: "1rem",
                   lineHeight: "1.6",
                 }}
-                maxLength={500}
+                maxLength={MAX_TEXT_LENGTH}
               />
-              <div className="text-right mt-1 text-sm" style={{ color: "var(--text-muted)" }}>
-                {text.length}/500
+              <div
+                className="text-right mt-1 text-sm"
+                style={{ color: "var(--text-muted)" }}
+              >
+                {text.length}/{MAX_TEXT_LENGTH}
               </div>
             </div>
 
@@ -215,136 +288,55 @@ export default function Home() {
                 )}
               </div>
 
-              {/* 温暖系 */}
-              <p className="text-xs mb-2" style={{ color: "var(--text-muted)" }}>温暖系</p>
-              <div className="flex flex-wrap gap-2 mb-3">
-                {EMOTIONS.filter(e => ["calm","joy","touched","happy","grateful"].includes(e.id)).map((emotion) => {
-                  const isSelected = selectedEmotions.includes(emotion.id);
-                  const isDisabled = !isSelected && selectedEmotions.length >= MAX_EMOTIONS;
-                  return (
-                    <button
-                      key={emotion.id}
-                      onClick={() => {
-                        if (isSelected) {
-                          setSelectedEmotions(selectedEmotions.filter(id => id !== emotion.id));
-                        } else if (selectedEmotions.length < MAX_EMOTIONS) {
-                          setSelectedEmotions([...selectedEmotions, emotion.id]);
-                        }
-                      }}
-                      disabled={isDisabled}
-                      className="emotion-chip px-4 py-2 rounded-full text-sm border"
-                      style={{
-                        borderColor: isSelected ? "var(--accent-amber)" : emotion.color + "44",
-                        color: isSelected ? "var(--bg-primary)" : isDisabled ? "var(--text-muted)" : emotion.color,
-                        backgroundColor: isSelected ? "var(--accent-amber)" : "transparent",
-                        opacity: isDisabled ? 0.4 : 1,
-                        cursor: isDisabled ? "not-allowed" : "pointer",
-                      }}
-                    >
-                      {emotion.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* 炽热系 */}
-              <p className="text-xs mb-2" style={{ color: "var(--text-muted)" }}>炽热系</p>
-              <div className="flex flex-wrap gap-2 mb-3">
-                {EMOTIONS.filter(e => ["passion","excited","thrilled","proud"].includes(e.id)).map((emotion) => {
-                  const isSelected = selectedEmotions.includes(emotion.id);
-                  const isDisabled = !isSelected && selectedEmotions.length >= MAX_EMOTIONS;
-                  return (
-                    <button
-                      key={emotion.id}
-                      onClick={() => {
-                        if (isSelected) {
-                          setSelectedEmotions(selectedEmotions.filter(id => id !== emotion.id));
-                        } else if (selectedEmotions.length < MAX_EMOTIONS) {
-                          setSelectedEmotions([...selectedEmotions, emotion.id]);
-                        }
-                      }}
-                      disabled={isDisabled}
-                      className="emotion-chip px-4 py-2 rounded-full text-sm border"
-                      style={{
-                        borderColor: isSelected ? "var(--accent-amber)" : emotion.color + "44",
-                        color: isSelected ? "var(--bg-primary)" : isDisabled ? "var(--text-muted)" : emotion.color,
-                        backgroundColor: isSelected ? "var(--accent-amber)" : "transparent",
-                        opacity: isDisabled ? 0.4 : 1,
-                        cursor: isDisabled ? "not-allowed" : "pointer",
-                      }}
-                    >
-                      {emotion.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* 冷色系 */}
-              <p className="text-xs mb-2" style={{ color: "var(--text-muted)" }}>冷色系</p>
-              <div className="flex flex-wrap gap-2 mb-3">
-                {EMOTIONS.filter(e => ["lonely","sorrow","lost","down"].includes(e.id)).map((emotion) => {
-                  const isSelected = selectedEmotions.includes(emotion.id);
-                  const isDisabled = !isSelected && selectedEmotions.length >= MAX_EMOTIONS;
-                  return (
-                    <button
-                      key={emotion.id}
-                      onClick={() => {
-                        if (isSelected) {
-                          setSelectedEmotions(selectedEmotions.filter(id => id !== emotion.id));
-                        } else if (selectedEmotions.length < MAX_EMOTIONS) {
-                          setSelectedEmotions([...selectedEmotions, emotion.id]);
-                        }
-                      }}
-                      disabled={isDisabled}
-                      className="emotion-chip px-4 py-2 rounded-full text-sm border"
-                      style={{
-                        borderColor: isSelected ? "var(--accent-amber)" : emotion.color + "44",
-                        color: isSelected ? "var(--bg-primary)" : isDisabled ? "var(--text-muted)" : emotion.color,
-                        backgroundColor: isSelected ? "var(--accent-amber)" : "transparent",
-                        opacity: isDisabled ? 0.4 : 1,
-                        cursor: isDisabled ? "not-allowed" : "pointer",
-                      }}
-                    >
-                      {emotion.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* 复杂系 */}
-              <p className="text-xs mb-2" style={{ color: "var(--text-muted)" }}>复杂系</p>
-              <div className="flex flex-wrap gap-2 mb-3">
-                {EMOTIONS.filter(e => ["relief","embarrassed","awkward","collapsed","nostalgic","bittersweet","awe"].includes(e.id)).map((emotion) => {
-                  const isSelected = selectedEmotions.includes(emotion.id);
-                  const isDisabled = !isSelected && selectedEmotions.length >= MAX_EMOTIONS;
-                  return (
-                    <button
-                      key={emotion.id}
-                      onClick={() => {
-                        if (isSelected) {
-                          setSelectedEmotions(selectedEmotions.filter(id => id !== emotion.id));
-                        } else if (selectedEmotions.length < MAX_EMOTIONS) {
-                          setSelectedEmotions([...selectedEmotions, emotion.id]);
-                        }
-                      }}
-                      disabled={isDisabled}
-                      className="emotion-chip px-4 py-2 rounded-full text-sm border"
-                      style={{
-                        borderColor: isSelected ? "var(--accent-amber)" : emotion.color + "44",
-                        color: isSelected ? "var(--bg-primary)" : isDisabled ? "var(--text-muted)" : emotion.color,
-                        backgroundColor: isSelected ? "var(--accent-amber)" : "transparent",
-                        opacity: isDisabled ? 0.4 : 1,
-                        cursor: isDisabled ? "not-allowed" : "pointer",
-                      }}
-                    >
-                      {emotion.label}
-                    </button>
-                  );
-                })}
-              </div>
+              {EMOTION_GROUPS.map((group) => (
+                <div key={group.key}>
+                  <p
+                    className="text-xs mb-2"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {group.label}
+                  </p>
+                  <div className="flex flex-wrap gap-2 mb-3">
+                    {EMOTIONS.filter((e) => e.group === group.key).map(
+                      (emotion) => {
+                        const isSelected = selectedEmotions.includes(emotion.id);
+                        const isDisabled =
+                          !isSelected && selectedEmotions.length >= MAX_EMOTIONS;
+                        return (
+                          <button
+                            key={emotion.id}
+                            type="button"
+                            onClick={() => toggleEmotion(emotion.id)}
+                            disabled={isDisabled}
+                            className="emotion-chip px-4 py-2 rounded-full text-sm border"
+                            style={{
+                              borderColor: isSelected
+                                ? "var(--accent-amber)"
+                                : emotion.color + "44",
+                              color: isSelected
+                                ? "var(--bg-primary)"
+                                : isDisabled
+                                  ? "var(--text-muted)"
+                                  : emotion.color,
+                              backgroundColor: isSelected
+                                ? "var(--accent-amber)"
+                                : "transparent",
+                              opacity: isDisabled ? 0.4 : 1,
+                              cursor: isDisabled ? "not-allowed" : "pointer",
+                            }}
+                          >
+                            {emotion.label}
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
 
             <button
+              type="button"
               onClick={handleGenerate}
               disabled={!text.trim()}
               className="btn-primary w-full py-4 rounded-xl text-lg font-medium disabled:opacity-40 disabled:cursor-not-allowed"
@@ -357,7 +349,10 @@ export default function Home() {
             </button>
 
             {error && (
-              <p className="text-center mt-4 text-sm" style={{ color: "#C9544D" }}>
+              <p
+                className="text-center mt-4 text-sm"
+                style={{ color: "#C9544D" }}
+              >
                 {error}
               </p>
             )}
@@ -371,13 +366,15 @@ export default function Home() {
               <div
                 className="absolute inset-0 rounded-full animate-pulse-glow"
                 style={{
-                  background: "radial-gradient(circle, var(--accent-amber) 0%, transparent 70%)",
+                  background:
+                    "radial-gradient(circle, var(--accent-amber) 0%, transparent 70%)",
                 }}
               />
               <div
                 className="absolute inset-3 rounded-full animate-pulse-glow"
                 style={{
-                  background: "radial-gradient(circle, var(--accent-amber) 0%, transparent 60%)",
+                  background:
+                    "radial-gradient(circle, var(--accent-amber) 0%, transparent 60%)",
                   opacity: 0.5,
                   animationDelay: "0.5s",
                 }}
@@ -392,7 +389,8 @@ export default function Home() {
                     i <= loadingStep ? "opacity-100" : "opacity-0"
                   }`}
                   style={{
-                    backgroundColor: i === loadingStep ? "var(--accent-glow)" : "transparent",
+                    backgroundColor:
+                      i === loadingStep ? "var(--accent-glow)" : "transparent",
                     animationDelay: `${i * 0.3}s`,
                     transition: "all 0.5s ease",
                   }}
@@ -401,7 +399,10 @@ export default function Home() {
                   <span
                     className="text-sm"
                     style={{
-                      color: i === loadingStep ? "var(--accent-amber)" : "var(--text-muted)",
+                      color:
+                        i === loadingStep
+                          ? "var(--accent-amber)"
+                          : "var(--text-muted)",
                       fontWeight: i === loadingStep ? 500 : 400,
                     }}
                   >
@@ -418,16 +419,18 @@ export default function Home() {
 
         {/* ====== Result Section ====== */}
         {result && (
-          <section ref={resultRef} className="w-full max-w-md mb-12 animate-fade-in">
-            {/* Memory Card */}
+          <section
+            ref={resultRef}
+            className="w-full max-w-md mb-12 animate-fade-in"
+          >
             <div
               ref={cardRef}
               className="memory-card"
               style={{ borderColor: emotionColor + "33" }}
             >
-              {/* Image */}
               {result.imageUrl ? (
                 <div className="memory-card-image">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={result.imageUrl}
                     alt="记忆投射物"
@@ -446,7 +449,10 @@ export default function Home() {
                       </p>
                     )}
                     <div className="flex items-center justify-between mt-2">
-                      <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                      <span
+                        className="text-xs"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
                         {formatTimestamp(result.timestamp)}
                       </span>
                     </div>
@@ -454,16 +460,20 @@ export default function Home() {
                 </div>
               ) : (
                 <div
-                  className="w-full aspect-square flex items-center justify-center"
+                  className="w-full aspect-square flex flex-col items-center justify-center gap-2 px-6"
                   style={{ backgroundColor: "var(--bg-secondary)" }}
                 >
                   <p style={{ color: "#C9544D" }}>图片生成失败</p>
+                  <p
+                    className="text-xs text-center"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    解读仍已生成，可稍后再试或换一段描述
+                  </p>
                 </div>
               )}
 
-              {/* Card Body */}
               <div className="memory-card-body">
-                {/* Category */}
                 <div className="flex items-center gap-2 mb-3">
                   <div
                     className="w-2 h-2 rounded-full"
@@ -471,13 +481,15 @@ export default function Home() {
                   />
                   <span
                     className="text-lg font-medium"
-                    style={{ color: emotionColor, fontFamily: "'Noto Serif SC', serif" }}
+                    style={{
+                      color: emotionColor,
+                      fontFamily: "'Noto Serif SC', serif",
+                    }}
                   >
                     {result.category}
                   </span>
                 </div>
 
-                {/* Interpretation */}
                 {result.interpretation && (
                   <p
                     className="text-sm leading-relaxed mb-4"
@@ -491,13 +503,13 @@ export default function Home() {
                   </p>
                 )}
 
-                {/* Divider */}
                 <div
                   className="h-px mb-3"
-                  style={{ background: `linear-gradient(to right, transparent, ${emotionColor}33, transparent)` }}
+                  style={{
+                    background: `linear-gradient(to right, transparent, ${emotionColor}33, transparent)`,
+                  }}
                 />
 
-                {/* Options */}
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
@@ -505,18 +517,22 @@ export default function Home() {
                     onChange={(e) => setShowText(e.target.checked)}
                     className="momenta-checkbox"
                   />
-                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  <span
+                    className="text-xs"
+                    style={{ color: "var(--text-muted)" }}
+                  >
                     在卡片上显示我的文字
                   </span>
                 </label>
               </div>
             </div>
 
-            {/* Action Buttons */}
             <div className="flex flex-col gap-3 mt-6">
               <button
+                type="button"
                 onClick={handleDownloadCard}
-                className="btn-primary w-full py-3.5 rounded-xl text-sm font-medium"
+                disabled={!result.imageUrl}
+                className="btn-primary w-full py-3.5 rounded-xl text-sm font-medium disabled:opacity-40"
                 style={{
                   backgroundColor: "var(--accent-amber)",
                   color: "var(--bg-primary)",
@@ -526,6 +542,7 @@ export default function Home() {
               </button>
 
               <button
+                type="button"
                 onClick={handleShare}
                 className="btn-secondary w-full py-3.5 rounded-xl text-sm font-medium border"
                 style={{
@@ -538,6 +555,7 @@ export default function Home() {
               </button>
 
               <button
+                type="button"
                 onClick={handleReset}
                 className="text-sm py-2 cursor-pointer"
                 style={{ color: "var(--text-muted)" }}
@@ -548,9 +566,11 @@ export default function Home() {
           </section>
         )}
 
-        {/* Footer */}
         <footer className="mt-auto pt-8">
-          <p className="text-xs" style={{ color: "var(--text-muted)", opacity: 0.6 }}>
+          <p
+            className="text-xs"
+            style={{ color: "var(--text-muted)", opacity: 0.6 }}
+          >
             Momenta凝刻 — 每个瞬间都值得被冻结
           </p>
         </footer>
@@ -559,7 +579,6 @@ export default function Home() {
   );
 }
 
-// ====== Floating Particles Component ======
 function Particles() {
   const [mounted, setMounted] = useState(false);
   const [particles] = useState(() =>

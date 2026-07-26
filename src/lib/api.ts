@@ -1,4 +1,11 @@
-import { GenerationRequest, GenerationResult, AnalysisResult, EMOTIONS } from "./types";
+import {
+  GenerationRequest,
+  GenerationResult,
+  AnalysisResult,
+  emotionLabelsFromIds,
+  primaryEmotionColor,
+  normalizeEmotionIds,
+} from "./types";
 
 // ============================================================
 // API Configuration
@@ -13,18 +20,50 @@ const CONFIG = {
   useMock: !process.env.SILICONFLOW_API_KEY || !process.env.DEEPSEEK_API_KEY,
 };
 
+export class GenerationError extends Error {
+  code: string;
+  constructor(message: string, code = "INTERNAL") {
+    super(message);
+    this.name = "GenerationError";
+    this.code = code;
+  }
+}
+
+function resolveEmotions(request: GenerationRequest): {
+  ids: string[];
+  labels: string[];
+  emotionText: string;
+  emotionColor: string;
+} {
+  const ids = normalizeEmotionIds(request.emotions);
+  const labels = emotionLabelsFromIds(ids);
+  return {
+    ids,
+    labels,
+    emotionText: labels.length > 0 ? labels.join("、") : "平静",
+    emotionColor: primaryEmotionColor(ids),
+  };
+}
+
 // ============================================================
 // 核心生成函数
 // ============================================================
 export async function generateMomenta(
   request: GenerationRequest
 ): Promise<GenerationResult> {
-  console.log("generateMomenta called, useMock:", CONFIG.useMock);
+  const normalized: GenerationRequest = {
+    text: request.text.trim(),
+    emotions: normalizeEmotionIds(request.emotions),
+  };
+
+  console.log("generateMomenta called, useMock:", CONFIG.useMock, {
+    emotions: normalized.emotions,
+  });
 
   if (CONFIG.useMock) {
-    return mockGenerate(request);
+    return mockGenerate(normalized);
   }
-  return realGenerate(request);
+  return realGenerate(normalized);
 }
 
 // ============================================================
@@ -38,35 +77,50 @@ const MOCK_IMAGES = [
 ];
 
 const MOCK_DATA = [
-  { category: "星尘鹿", interpretation: "你描述的那个瞬间，被凝固为一只由星尘构成的鹿 — 它站在薄雾中，鹿角上挂着未落下的露珠。这只鹿代表着宁静中的力量，是你内心深处最柔软的坚持。" },
-  { category: "时光树", interpretation: "你的记忆被凝固为一棵时光树 — 根系是时钟的指针，叶片是半透明的金色。每一次风吹都是时间在低语，记录着你那些不曾说出口的成长。" },
-  { category: "记忆水母", interpretation: "那个瞬间化作了一只记忆水母 — 它在深海中缓缓漂浮，触须是光线织成的丝线。它代表着你在那个时刻的柔软与透明，一切都刚刚好。" },
-  { category: "梦境星球", interpretation: "你的瞬间被投射为一颗微型星球 — 表面布满裂纹，裂缝中透出温暖的琥珀色光芒。这颗星球孤独却不自卑，它是你独有宇宙的证据。" },
+  {
+    category: "星尘鹿",
+    interpretation:
+      "你描述的那个瞬间，被凝固为一只由星尘构成的鹿 — 它站在薄雾中，鹿角上挂着未落下的露珠。这只鹿代表着宁静中的力量，是你内心深处最柔软的坚持。",
+  },
+  {
+    category: "时光树",
+    interpretation:
+      "你的记忆被凝固为一棵时光树 — 根系是时钟的指针，叶片是半透明的金色。每一次风吹都是时间在低语，记录着你那些不曾说出口的成长。",
+  },
+  {
+    category: "记忆水母",
+    interpretation:
+      "那个瞬间化作了一只记忆水母 — 它在深海中缓缓漂浮，触须是光线织成的丝线。它代表着你在那个时刻的柔软与透明，一切都刚刚好。",
+  },
+  {
+    category: "梦境星球",
+    interpretation:
+      "你的瞬间被投射为一颗微型星球 — 表面布满裂纹，裂缝中透出温暖的琥珀色光芒。这颗星球孤独却不自卑，它是你独有宇宙的证据。",
+  },
 ];
 
 async function mockGenerate(
   request: GenerationRequest
 ): Promise<GenerationResult> {
-  // 模拟分步延迟
   await new Promise((resolve) => setTimeout(resolve, 1500));
   await new Promise((resolve) => setTimeout(resolve, 1500));
 
   const idx = Math.floor(Math.random() * MOCK_IMAGES.length);
   const mock = MOCK_DATA[idx];
+  const { emotionColor } = resolveEmotions(request);
 
   return {
     imageUrl: MOCK_IMAGES[idx],
     prompt: buildMockPrompt(request),
     category: mock.category,
     interpretation: mock.interpretation,
-    emotionColor: "#C9A55C",
+    emotionColor,
     timestamp: new Date().toISOString(),
   };
 }
 
 function buildMockPrompt(request: GenerationRequest): string {
-  const emotionLabels = (request.emotions || []).map(id => EMOTIONS.find(e => e.id === id)?.label).filter(Boolean);
-  const emotionText = emotionLabels.length > 0 ? emotionLabels.join("、") : "平静";
+  const { emotionText } = resolveEmotions(request);
   return `Surreal dreamlike illustration, dark background, warm amber lighting. A mystical creature emerging from the memory of: "${request.text}". Emotion: ${emotionText}. Ethereal glow, fine art quality.`;
 }
 
@@ -92,8 +146,7 @@ async function realGenerate(
 async function analyzeWithLLM(
   request: GenerationRequest
 ): Promise<AnalysisResult> {
-  const emotionLabels = (request.emotions || []).map(id => EMOTIONS.find(e => e.id === id)?.label).filter(Boolean);
-  const emotionText = emotionLabels.length > 0 ? emotionLabels.join("、") : "平静";
+  const { emotionText, emotionColor } = resolveEmotions(request);
   console.log("Analyzing with LLM:", { text: request.text, emotions: emotionText });
 
   const systemPrompt = `你是一个记忆分析师，也是诗人。用户会描述一个瞬间，你需要：
@@ -135,25 +188,41 @@ async function analyzeWithLLM(
     );
 
     const data = await response.json();
+
+    if (!response.ok) {
+      console.error("LLM API error:", response.status, data);
+      throw new GenerationError("记忆解读服务暂时不可用", "LLM_FAIL");
+    }
+
     console.log("LLM response received");
     const content = data.choices?.[0]?.message?.content || "";
 
     const jsonMatch = content.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]);
-      return {
-        category: parsed.category || "星尘鹿",
-        visualKeywords: parsed.visualKeywords || ["starlight", "mist"],
-        composition: parsed.composition || "centered, ethereal",
-        emotionColor: parsed.emotionColor || "#C9A55C",
-        interpretation: parsed.interpretation || "你的瞬间被凝固为此，它代表着那些无法言说却真实存在的力量。",
-      };
+      try {
+        const parsed = JSON.parse(jsonMatch[0]);
+        return {
+          category: parsed.category || "星尘鹿",
+          visualKeywords: Array.isArray(parsed.visualKeywords)
+            ? parsed.visualKeywords
+            : ["starlight", "mist"],
+          composition: parsed.composition || "centered, ethereal",
+          emotionColor: parsed.emotionColor || emotionColor,
+          interpretation:
+            parsed.interpretation ||
+            "你的瞬间被凝固为此，它代表着那些无法言说却真实存在的力量。",
+        };
+      } catch (parseError) {
+        console.error("LLM JSON parse failed:", parseError);
+      }
     }
 
-    return getDefaultAnalysis();
+    return getDefaultAnalysis(emotionColor);
   } catch (error) {
+    if (error instanceof GenerationError) throw error;
     console.error("LLM analysis failed:", error);
-    return getDefaultAnalysis();
+    // 分析失败时降级默认解读，仍尝试生图
+    return getDefaultAnalysis(emotionColor);
   }
 }
 
@@ -163,8 +232,7 @@ async function generateImage(
 ): Promise<string> {
   const stylePrefix =
     "Surreal dreamlike illustration, dark background, warm amber lighting, ethereal glow, fine art quality, ";
-  const emotionLabels = (request.emotions || []).map(id => EMOTIONS.find(e => e.id === id)?.label).filter(Boolean);
-  const emotionText = emotionLabels.length > 0 ? emotionLabels.join("、") : "平静";
+  const { emotionText } = resolveEmotions(request);
   const emotionSuffix = `, atmosphere: ${emotionText}, mood: ${analysis.emotionColor}`;
 
   const prompt =
@@ -206,12 +274,13 @@ async function generateImage(
   }
 }
 
-function getDefaultAnalysis(): AnalysisResult {
+function getDefaultAnalysis(emotionColor = "#C9A55C"): AnalysisResult {
   return {
     category: "星尘鹿",
     visualKeywords: ["bioluminescent", "starlight", "mist", "crystal antlers"],
     composition: "centered, emerging from fog",
-    emotionColor: "#C9A55C",
-    interpretation: "你的瞬间被凝固为一只星尘鹿 — 它站在薄雾中，鹿角上挂着未落下的露珠。它代表着宁静中的力量，是你内心深处最柔软的坚持。",
+    emotionColor,
+    interpretation:
+      "你的瞬间被凝固为一只星尘鹿 — 它站在薄雾中，鹿角上挂着未落下的露珠。它代表着宁静中的力量，是你内心深处最柔软的坚持。",
   };
 }
